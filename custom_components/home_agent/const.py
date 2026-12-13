@@ -209,10 +209,12 @@ DEFAULT_HISTORY_PERSIST: Final = True
 DEFAULT_COMPRESSION_LEVEL: Final = "medium"
 DEFAULT_PRESERVE_RECENT_MESSAGES: Final = 3
 DEFAULT_SUMMARIZATION_ENABLED: Final = False
+NO_CONTEXT_MESSAGE = "No relevant context available."
 
 # Default values - System Prompt
 DEFAULT_PROMPT_USE_DEFAULT: Final = True
 DEFAULT_PROMPT_INCLUDE_LABELS: Final = False
+
 
 # Default values - Tool Configuration
 DEFAULT_TOOLS_ENABLE_NATIVE: Final = True
