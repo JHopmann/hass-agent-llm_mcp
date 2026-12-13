@@ -135,6 +135,11 @@ CONF_SESSION_PERSISTENCE_ENABLED: Final = "session_persistence_enabled"
 CONTEXT_MODE_DIRECT: Final = "direct"
 CONTEXT_MODE_VECTOR_DB: Final = "vector_db"
 
+# Markers inside the context string that the providers produce
+MEMORY_CONTEXT_HEADER: Final = "## Relevant Information from Past Conversations"
+VECTOR_DB_FALLBACK_MARKER: Final = "[Fallback mode - Vector DB unavailable]"
+NO_CONTEXT_MESSAGE: Final = "No relevant context found."
+
 # Context format options
 CONTEXT_FORMAT_JSON: Final = "json"
 CONTEXT_FORMAT_NATURAL_LANGUAGE: Final = "natural_language"
@@ -209,7 +214,6 @@ DEFAULT_HISTORY_PERSIST: Final = True
 DEFAULT_COMPRESSION_LEVEL: Final = "medium"
 DEFAULT_PRESERVE_RECENT_MESSAGES: Final = 3
 DEFAULT_SUMMARIZATION_ENABLED: Final = False
-NO_CONTEXT_MESSAGE = "No relevant context available."
 
 # Default values - System Prompt
 DEFAULT_PROMPT_USE_DEFAULT: Final = True
