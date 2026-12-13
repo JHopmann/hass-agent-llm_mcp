@@ -112,6 +112,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import intent, template
 
 from ..const import (
+    CONF_DEBUG_LOGGING,
     CONF_CONTEXT_ENTITIES,
     CONF_CONTEXT_MODE,
     CONF_EMIT_EVENTS,
@@ -121,6 +122,7 @@ from ..const import (
     CONF_HISTORY_MAX_TOKENS,
     CONF_HISTORY_PERSIST,
     CONF_LLM_MODEL,
+    CONF_MCP_ENABLED,
     CONF_MEMORY_EXTRACTION_ENABLED,
     CONF_PROMPT_CUSTOM_ADDITIONS,
     CONF_PROMPT_INCLUDE_LABELS,
@@ -131,6 +133,7 @@ from ..const import (
     CONF_TOOLS_TIMEOUT,
     DEFAULT_HISTORY_MAX_MESSAGES,
     DEFAULT_HISTORY_MAX_TOKENS,
+    DEFAULT_MCP_ENABLED,
     DEFAULT_MEMORY_EXTRACTION_ENABLED,
     DEFAULT_PROMPT_INCLUDE_LABELS,
     DEFAULT_SYSTEM_PROMPT,
@@ -169,6 +172,7 @@ _LITERAL_TEMPLATE_EXAMPLE_RE = re.compile(
     r"(?P<quote>[\"'])(?P<expr>\{\{.*?\}\})(?P=quote)",
     re.IGNORECASE,
 )
+_JSON_CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*(.*?)\s*```$", re.IGNORECASE | re.DOTALL)
 
 
 class HomeAgent(
@@ -227,6 +231,7 @@ class HomeAgent(
 
         # Memory manager reference (will be populated from hass.data if available)
         self._memory_manager = None
+        self._mcp_manager = None
 
         _LOGGER.info("Home Agent initialized with model %s", config.get(CONF_LLM_MODEL))
 
@@ -255,6 +260,17 @@ class HomeAgent(
                     self._memory_manager = entry_data["memory_manager"]
                     break
         return self._memory_manager
+
+    @property
+    def mcp_manager(self) -> Any:
+        """Get MCP manager from hass.data if available."""
+        if self._mcp_manager is None:
+            domain_data = self.hass.data.get(DOMAIN, {})
+            for entry_data in domain_data.values():
+                if isinstance(entry_data, dict) and "mcp_manager" in entry_data:
+                    self._mcp_manager = entry_data["mcp_manager"]
+                    break
+        return self._mcp_manager
 
     def _ensure_tools_registered(self) -> None:
         """Ensure tools are registered (lazy registration).
@@ -468,6 +484,18 @@ class HomeAgent(
             external_llm = ExternalLLMTool(self.hass, self.config)
             self.tool_handler.register_tool(external_llm)
             _LOGGER.info("External LLM tool registered")
+
+        # Register MCP discovered tools if enabled and manager is available.
+        if self.config.get(CONF_MCP_ENABLED, DEFAULT_MCP_ENABLED):
+            mcp_manager = self.mcp_manager
+            if mcp_manager is not None:
+                registered_count = mcp_manager.register_discovered_tools(self.tool_handler)
+                _LOGGER.info("Registered %d discovered MCP tool(s)", registered_count)
+            else:
+                _LOGGER.warning(
+                    "MCP is enabled in config, but MCP manager is not available; "
+                    "skipping MCP tool registration"
+                )
 
         # Register custom tools from configuration
         custom_tools_config = self.config.get(CONF_TOOLS_CUSTOM, [])
@@ -733,6 +761,77 @@ class HomeAgent(
             return f"{prefix}{quote}{{% raw %}}{expr}{{% endraw %}}{quote}"
 
         return _LITERAL_TEMPLATE_EXAMPLE_RE.sub(_repl, prompt)
+    def _extract_tool_call_from_content_fallback(
+        self,
+        content: Any,
+    ) -> tuple[list[dict[str, Any]], str | None]:
+        """Extract one tool call from JSON content when tool_calls is absent."""
+        if not isinstance(content, str):
+            return [], None
+
+        candidate = content.strip()
+        if not candidate:
+            return [], None
+
+        fenced = _JSON_CODE_FENCE_RE.match(candidate)
+        if fenced:
+            candidate = fenced.group(1).strip()
+
+        try:
+            parsed = json.loads(candidate)
+        except json.JSONDecodeError:
+            return [], None
+
+        if not isinstance(parsed, dict):
+            return [], None
+
+        tool_name = parsed.get("tool") or parsed.get("name")
+        arguments = parsed.get("arguments", parsed.get("parameters", parsed.get("params", {})))
+
+        # Additional fallback format:
+        # {"tool_name": {"arg": "value"}}
+        # Only accept when tool_name is a registered tool to avoid false positives.
+        extraction_mode = "wrapped"
+        if not tool_name:
+            registered_tools = set(self.tool_handler.get_registered_tools())
+            if len(parsed) == 1:
+                only_key = next(iter(parsed.keys()))
+                only_value = parsed[only_key]
+                if isinstance(only_key, str) and only_key in registered_tools and isinstance(
+                    only_value, dict
+                ):
+                    tool_name = only_key
+                    arguments = only_value
+                    extraction_mode = "flat"
+
+        if not isinstance(tool_name, str) or not tool_name.strip():
+            return [], None
+
+        if isinstance(arguments, str):
+            try:
+                arguments = json.loads(arguments)
+            except json.JSONDecodeError:
+                return [], None
+
+        if arguments is None:
+            arguments = {}
+
+        if not isinstance(arguments, dict):
+            return [], None
+
+        return (
+            [
+                {
+                    "id": f"fallback_tool_{time.time_ns()}",
+                    "type": "function",
+                    "function": {
+                        "name": tool_name.strip(),
+                        "arguments": json.dumps(arguments),
+                    },
+                }
+            ],
+            extraction_mode,
+        )
 
     async def process_message(
         self,
@@ -1498,6 +1597,35 @@ class HomeAgent(
 
             # Check if LLM wants to call tools
             tool_calls = response_message.get("tool_calls", [])
+
+            # Fallback for models that output tool call JSON in message content.
+            if not tool_calls and response_message.get("content"):
+                tool_calls, extraction_mode = self._extract_tool_call_from_content_fallback(
+                    response_message.get("content")
+                )
+                if tool_calls:
+                    response_message["tool_calls"] = tool_calls
+                    response_message["content"] = ""
+                    if self.config.get(CONF_DEBUG_LOGGING, False):
+                        fallback_func = tool_calls[0].get("function", {})
+                        fallback_name = fallback_func.get("name", "")
+                        fallback_args_raw = fallback_func.get("arguments", "{}")
+                        try:
+                            fallback_args = json.loads(fallback_args_raw)
+                        except Exception:  # pylint: disable=broad-except
+                            fallback_args = fallback_args_raw
+                        if extraction_mode == "flat":
+                            _LOGGER.debug(
+                                "Fallback tool extraction (flat format): %s with %s",
+                                fallback_name,
+                                fallback_args,
+                            )
+                        else:
+                            _LOGGER.debug(
+                                "Fallback tool extraction: %s with %s",
+                                fallback_name,
+                                fallback_args,
+                            )
 
             # Always log tool call detection for debugging
             if tool_calls:
