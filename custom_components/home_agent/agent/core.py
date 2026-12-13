@@ -113,6 +113,7 @@ from homeassistant.helpers import intent, template
 from ..const import (
     CONF_CONTEXT_ENTITIES,
     CONF_CONTEXT_MODE,
+    CONF_DIRECT_ENTITIES,
     CONF_EMIT_EVENTS,
     CONF_EXTERNAL_LLM_ENABLED,
     CONF_HISTORY_ENABLED,
@@ -120,6 +121,7 @@ from ..const import (
     CONF_HISTORY_MAX_TOKENS,
     CONF_HISTORY_PERSIST,
     CONF_LLM_MODEL,
+    CONF_MCP_ENABLED,
     CONF_MEMORY_EXTRACTION_ENABLED,
     CONF_PROMPT_CUSTOM_ADDITIONS,
     CONF_PROMPT_INCLUDE_LABELS,
@@ -128,8 +130,11 @@ from ..const import (
     CONF_TOOLS_CUSTOM,
     CONF_TOOLS_MAX_CALLS_PER_TURN,
     CONF_TOOLS_TIMEOUT,
+    CONTEXT_MODE_VECTOR_DB,
+    DEFAULT_CONTEXT_MODE,
     DEFAULT_HISTORY_MAX_MESSAGES,
     DEFAULT_HISTORY_MAX_TOKENS,
+    DEFAULT_MCP_ENABLED,
     DEFAULT_MEMORY_EXTRACTION_ENABLED,
     DEFAULT_PROMPT_INCLUDE_LABELS,
     DEFAULT_SYSTEM_PROMPT,
@@ -140,9 +145,12 @@ from ..const import (
     EVENT_CONVERSATION_STARTED,
     EVENT_ERROR,
     EVENT_STREAMING_ERROR,
+    MEMORY_CONTEXT_HEADER,
+    NO_CONTEXT_MESSAGE,
     TOOL_QUERY_EXTERNAL_LLM,
+    VECTOR_DB_FALLBACK_MARKER,
 )
-from ..context_manager import ContextManager
+from ..context_manager import ContextManager, parse_direct_entities
 from ..conversation import ConversationHistoryManager
 from ..exceptions import (
     AuthenticationError,
@@ -221,6 +229,7 @@ class HomeAgent(
 
         # Memory manager reference (will be populated from hass.data if available)
         self._memory_manager = None
+        self._mcp_manager = None
 
         _LOGGER.info("Home Agent initialized with model %s", config.get(CONF_LLM_MODEL))
 
@@ -249,6 +258,17 @@ class HomeAgent(
                     self._memory_manager = entry_data["memory_manager"]
                     break
         return self._memory_manager
+
+    @property
+    def mcp_manager(self) -> Any:
+        """Get MCP manager from hass.data if available."""
+        if self._mcp_manager is None:
+            domain_data = self.hass.data.get(DOMAIN, {})
+            for entry_data in domain_data.values():
+                if isinstance(entry_data, dict) and "mcp_manager" in entry_data:
+                    self._mcp_manager = entry_data["mcp_manager"]
+                    break
+        return self._mcp_manager
 
     def _ensure_tools_registered(self) -> None:
         """Ensure tools are registered (lazy registration).
@@ -463,6 +483,18 @@ class HomeAgent(
             self.tool_handler.register_tool(external_llm)
             _LOGGER.info("External LLM tool registered")
 
+        # Register MCP discovered tools if enabled and manager is available.
+        if self.config.get(CONF_MCP_ENABLED, DEFAULT_MCP_ENABLED):
+            mcp_manager = self.mcp_manager
+            if mcp_manager is not None:
+                registered_count = mcp_manager.register_discovered_tools(self.tool_handler)
+                _LOGGER.info("Registered %d discovered MCP tool(s)", registered_count)
+            else:
+                _LOGGER.warning(
+                    "MCP is enabled in config, but MCP manager is not available; "
+                    "skipping MCP tool registration"
+                )
+
         # Register custom tools from configuration
         custom_tools_config = self.config.get(CONF_TOOLS_CUSTOM, [])
         if custom_tools_config:
@@ -656,6 +688,8 @@ class HomeAgent(
         # Template variables available to custom prompts
         template_vars = {
             "entity_context": entity_context,
+            # What the default prompt adds after its CSV of all exposed entities
+            "relevant_context": self._default_prompt_context(entity_context),
             "exposed_entities": self.get_exposed_entities(),
             "ha_name": self.hass.config.location_name,
             "current_device_id": device_id,
@@ -678,6 +712,43 @@ class HomeAgent(
             prompt += f"\n\n## Additional Context\n\n{rendered_additions}"
 
         return prompt
+
+    def _default_prompt_context(self, entity_context: str) -> str:
+        """Pick the part of the retrieved context the default prompt should add.
+
+        The default prompt already lists every exposed entity as CSV. Context
+        that only repeats those entities would double the prompt for nothing,
+        so it is left out and only what the CSV lacks is added:
+
+        - Vector DB mode: everything (relevant entities with detail, the
+          whole-house summary, memories).
+        - Direct mode with a configured entity list: everything, since the
+          list is the detail the user asked for.
+        - Direct mode over all exposed entities, and the vector DB fallback
+          (which is the same thing): memories only.
+
+        Custom prompts are not affected; they keep the full ``entity_context``.
+
+        Args:
+            entity_context: Context string from the context manager.
+
+        Returns:
+            Text for the default prompt's context section, or "" for none.
+        """
+        context = (entity_context or "").strip()
+        if not context or context.rstrip(".") == NO_CONTEXT_MESSAGE.rstrip("."):
+            return ""
+
+        mode = self.config.get(CONF_CONTEXT_MODE, DEFAULT_CONTEXT_MODE)
+        repeats_csv = VECTOR_DB_FALLBACK_MARKER in context or (
+            mode != CONTEXT_MODE_VECTOR_DB
+            and not parse_direct_entities(self.config.get(CONF_DIRECT_ENTITIES))
+        )
+        if not repeats_csv:
+            return entity_context
+
+        start = context.find(MEMORY_CONTEXT_HEADER)
+        return context[start:].strip() if start >= 0 else ""
 
     def _render_template(self, template_str: str, variables: dict[str, Any] | None = None) -> str:
         """Render a Jinja2 template string.
@@ -1170,10 +1241,11 @@ class HomeAgent(
                     messages.append(msg)
 
                 elif isinstance(content_item, conversation.ToolResultContent):
+
                     def json_encoder(obj):
                         if isinstance(obj, (datetime, date)):
                             return obj.isoformat()
-                        raise TypeError ("Object of type %s is not JSON serializable" % type(obj))
+                        raise TypeError("Object of type %s is not JSON serializable" % type(obj))
 
                     messages.append(
                         {
