@@ -167,6 +167,11 @@ from .memory_extraction import MemoryExtractionMixin
 from .streaming import StreamingMixin
 
 _LOGGER = logging.getLogger(__name__)
+_LITERAL_TEMPLATE_EXAMPLE_RE = re.compile(
+    r"(?P<prefix>(?:[\"']template[\"']\s*:\s*|template\s*=\s*|template\s*:\s*))"
+    r"(?P<quote>[\"'])(?P<expr>\{\{.*?\}\})(?P=quote)",
+    re.IGNORECASE,
+)
 _JSON_CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*(.*?)\s*```$", re.IGNORECASE | re.DOTALL)
 
 
@@ -726,6 +731,8 @@ class HomeAgent(
         if not template_str:
             return ""
 
+        template_str = self._escape_literal_template_examples(template_str)
+
         try:
             tpl = template.Template(template_str, self.hass)
             result = tpl.async_render(variables or {})
@@ -735,6 +742,25 @@ class HomeAgent(
             _LOGGER.warning("Template rendering failed: %s. Using raw template.", err)
             return template_str
 
+    def _escape_literal_template_examples(self, prompt: str) -> str:
+        """Keep Jinja examples literal for tool usage explanations.
+
+        Any value that looks like a literal template argument (for example
+        `template="{{ now() }}"`) is wrapped in `{% raw %}` blocks so the model
+        sees the syntax instead of an evaluated timestamp.
+        """
+
+        def _repl(match: re.Match[str]) -> str:
+            prefix = match.group("prefix")
+            quote = match.group("quote")
+            expr = match.group("expr")
+
+            if "{% raw %}" in expr or "{% endraw %}" in expr:
+                return match.group(0)
+
+            return f"{prefix}{quote}{{% raw %}}{expr}{{% endraw %}}{quote}"
+
+        return _LITERAL_TEMPLATE_EXAMPLE_RE.sub(_repl, prompt)
     def _extract_tool_call_from_content_fallback(
         self,
         content: Any,
