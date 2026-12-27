@@ -567,12 +567,12 @@ class HomeAgentConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):  # type: ig
     @staticmethod
     @callback
     def async_get_options_flow(
-        _config_entry: config_entries.ConfigEntry,
+        config_entry: config_entries.ConfigEntry,
     ) -> HomeAgentOptionsFlow:
         """Get the options flow for this handler.
 
         Args:
-            _config_entry: Provided by Home Assistant, not needed with OptionsFlowWithReload
+            config_entry: Provided by Home Assistant, not needed with OptionsFlowWithReload
 
         Returns:
             HomeAgentOptionsFlow instance
@@ -1371,7 +1371,7 @@ class HomeAgentOptionsFlow(config_entries.OptionsFlowWithReload):
                     merged[CONF_MCP_TRANSPORT] = merged[CONF_MCP_TRANSPORT].lower()
 
             updated_options = {
-                **self._config_entry.options,
+                **self.config_entry.options,
                 CONF_MCP_ENABLED: merged[CONF_MCP_ENABLED],
                 CONF_MCP_TRANSPORT: merged[CONF_MCP_TRANSPORT],
                 CONF_MCP_URL: merged[CONF_MCP_URL],
