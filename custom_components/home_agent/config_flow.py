@@ -1316,7 +1316,7 @@ class HomeAgentOptionsFlow(config_entries.OptionsFlowWithReload):
     ) -> config_entries.ConfigFlowResult:
         """Configure MCP manager/tool settings."""
         current_options = self.config_entry.options
-        current_data = self._config_entry.data
+        current_data = self.config_entry.data
 
         defaults = {
             CONF_MCP_ENABLED: current_options.get(
