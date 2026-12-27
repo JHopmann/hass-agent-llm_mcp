@@ -189,7 +189,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if mcp_enabled:
         try:
             mcp_manager = MCPClientManager(hass, config)
-            await mcp_manager.async_setup()
+            if entry.options.get(CONF_MCP_ENABLED, False):
+                entry.async_create_background_task(
+                hass,
+                asyncio.wait_for(mcp_manager.async_setup(), timeout=30),
+                "home_agent_mcp_setup"
+            )
             hass.data[DOMAIN][entry.entry_id]["mcp_manager"] = mcp_manager
             _LOGGER.info("MCP Client Manager enabled for this entry")
         except Exception as err:
