@@ -245,7 +245,12 @@ class DirectContextProvider(ContextProvider):
 
         if "brightness" in attributes:
             # Convert brightness (0-255) to percentage
-            brightness_pct = int((attributes["brightness"] / 255) * 100)
+            # Fix: Check first, if None
+            brightness = attributes.get("brightness")
+            if brightness is not None:
+                brightness_pct = int((brightness / 255) * 100)
+            else:
+                brightness_pct = None  # oder einen anderen Standardwert verwenden
             parts.append(f"at {brightness_pct}% brightness")
 
         if "color_temp" in attributes:
